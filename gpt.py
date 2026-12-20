@@ -285,9 +285,8 @@ class ShardedDataLoader(DataLoaderBase):
         if process_rank == 0:
             print(f"found {len(self.shards)} shards for split  {self.split}")
 
-        self.current_shard = 0
-        self.tokens = self._load_tokens(self.shards[self.current_shard])
-        self.current_pos = self.B * self.T * self.process_rank
+        self.current_shard = None
+        self.reset()
 
     def next_batch(self):
         B, T = self.B, self.T
@@ -304,6 +303,12 @@ class ShardedDataLoader(DataLoaderBase):
 
         return x, y
 
+    def reset(self):
+        self.current_pos = self.start_pos()
+        if self.current_shard != 0:
+            self.current_shard = 0
+            self.tokens = self._load_tokens(self.shards[self.current_shard])
+
 
 class DataLoader(DataLoaderBase):
     def __init__(self, B: int, T: int, process_rank: int, num_processes: int) -> None:
@@ -319,7 +324,7 @@ class DataLoader(DataLoaderBase):
             print(f"Loaded {len(tokens)} tokens")
             print(f"1 epoch = {len(tokens) // self.step_size()} batches")
 
-        self.current_pos = self.start_pos()
+        self.reset()
 
     def next_batch(self):
         B, T = self.B, self.T
@@ -333,6 +338,9 @@ class DataLoader(DataLoaderBase):
             self.current_pos = self.start_pos()
 
         return x, y
+
+    def reset(self):
+        self.current_pos = self.start_pos()
 
 
 # ---
@@ -449,6 +457,7 @@ if master_process:
     print(f"Gradient accum. steps: {grad_accum_steps}")
 
 dataloader = ShardedDataLoader(B, T, ddp_rank, ddp_world_size, "train")
+val_dataloader = ShardedDataLoader(B, T, ddp_rank, ddp_world_size, "val")
 torch.set_float32_matmul_precision("high")
 
 # Load model.
@@ -492,9 +501,31 @@ def get_lr(it, max_steps, max_lr, warmup_steps):
 
 
 for step in range(num_steps):
+    # Validation Loop.
+    if step % 100 == 0 or step == num_steps - 1:
+        model.eval()
+        val_dataloader.reset()
+        with torch.no_grad():
+            val_loss_steps = 20
+            val_loss_accum = 0.0
+            for _ in range(val_loss_steps):
+                x, y = val_dataloader.next_batch()
+                x, y = x.to(device), y.to(device)
+                with torch.autocast(device_type=device, dtype=torch.bfloat16):
+                    logits, loss = model(x, y)
+                loss /= val_loss_steps
+                val_loss_accum += loss.detach()
+            if is_ddp:
+                # All-reduce the loss to get the accum. loss across all GPUs.
+                dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
+            if master_process:
+                print(f"validation loss: {val_loss_accum.item():.4f}")
+
+    # Training Loop.
     t0 = time.time()
     optimizer.zero_grad()
     loss_accum = 0
+    model.train()
     for micro_step in range(grad_accum_steps):
         x, y = dataloader.next_batch()
         x, y = x.to(device), y.to(device)

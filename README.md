@@ -23,6 +23,7 @@ Feel free to play with the dataloader params.
 - [x] Training Optimizations
 - [x] Training hparams
 - [x] Distributed Training (DDP)
+- [x] Loading Fineweb 10B
 - [ ] Eval metrics
 - [ ] Full run
 
