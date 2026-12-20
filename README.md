@@ -8,6 +8,13 @@ Implementation of GPT 2 from scratch using PyTorch by hand (no agents/autocomple
 
 Compatible with Mac MPS and NVIDIA GPUs.
 
+## How to Run
+
+```torchrun --standalone --nproc_per_node=<num_gpus> gpt.py```
+
+This run training on the tinyshakespeare dataset (for now) for a few steps.
+Feel free to play with the dataloader params.
+
 ### Status
 
 - [x] Transformer
