@@ -4,6 +4,7 @@ Implementation of GPT 2 from scratch using PyTorch by hand (no agents/autocomple
 
 - Implementation in [gpt.py](gpt.py)
 - Benchmarks / Notes in [notes.md](notes.md)
+- Distributed GPU benchmarks [ddp.md](ddp.md)
 
 Compatible with Mac MPS and NVIDIA GPUs.
 
