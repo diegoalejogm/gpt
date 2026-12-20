@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.distributed as dist
+import numpy as np
 
 @dataclass
 class Config:
@@ -240,11 +241,67 @@ class GPT(nn.Module):
 import tiktoken
 
 
-class DataLoader:
-    def __init__(self, B, T, process_rank, num_processes) -> None:
-        self.B, self.T = B, T
+
+class DataLoaderBase:
+    B: int
+    T: int
+    process_rank: int
+    num_processes: int
+
+    def __init__(self, B: int, T: int, process_rank: int, num_processes: int):
+        self.B = B
+        self.T = T
         self.process_rank = process_rank
         self.num_processes = num_processes
+
+    def start_pos(self):
+        return self.B * self.T * self.process_rank
+
+    def step_size(self):
+        return self.B * self.T * self.num_processes
+
+
+class ShardedDataLoader(DataLoaderBase):
+    def _load_tokens(self, filename: str):
+        return torch.tensor(np.load(filename), dtype=torch.long)
+
+    def __init__(
+        self, B: int, T: int, process_rank: int, num_processes: int, split: str
+    ) -> None:
+        super().__init__(B, T, process_rank, num_processes)
+        self.split = split
+
+        data_root = "edu_fineweb10B"
+        self.shards = sorted(
+            os.path.join(data_root, s) for s in os.listdir(data_root) if split in s
+        )
+        assert len(self.shards) > 0, f"No shards found for split {self.split}"
+        if process_rank == 0:
+            print(f"found {len(self.shards)} shards for split  {self.split}")
+
+        self.current_shard = 0
+        self.tokens = self._load_tokens(self.shards[self.current_shard])
+        self.current_pos = self.B * self.T * self.process_rank
+
+    def next_batch(self):
+        B, T = self.B, self.T
+        buffer = self.tokens[self.current_pos : self.current_pos + (B * T) + 1]
+        x = buffer[:-1].view(B, T)
+        y = buffer[1:].view(B, T)
+        self.current_pos += self.step_size()
+
+        # Reset current_pos when it overflows.
+        if self.current_pos + (self.step_size() + 1) >= len(self.tokens):
+            self.current_shard = (self.current_shard + 1) % len(self.shards)
+            self.tokens = self._load_tokens(self.shards[self.current_shard])
+            self.current_pos = self.start_pos()
+
+        return x, y
+
+
+class DataLoader(DataLoaderBase):
+    def __init__(self, B: int, T: int, process_rank: int, num_processes: int) -> None:
+        super().__init__(B, T, process_rank, num_processes)
 
         with open("tinyshakespeare.txt", "r") as f:
             text = f.read()
@@ -270,11 +327,6 @@ class DataLoader:
             self.current_pos = self.start_pos()
 
         return x, y
-
-    def start_pos(self):
-        return self.B * self.T * self.process_rank
-    def step_size(self):
-        return self.B * self.T * self.num_processes
 
 
 # ---
@@ -374,7 +426,7 @@ def synchronize(device):
 
 # Load dataloader.
 total_batch_size = 524_288 # Approx 0.5M tokens.
-B = 32 # micro batch size.
+B = 64 # micro batch size.
 T = 1024 # sequence length.
 assert total_batch_size % (B*T*ddp_world_size) == 0
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
@@ -383,7 +435,7 @@ if master_process:
     print(f"Total batch size: {total_batch_size}")
     print(f"Gradient accum. steps: {grad_accum_steps}")
 
-dataloader = DataLoader(B, T, ddp_rank, ddp_world_size)
+dataloader = ShardedDataLoader(B, T, ddp_rank, ddp_world_size, "train")
 torch.set_float32_matmul_precision("high")
 
 # Load model.
@@ -397,15 +449,18 @@ raw_model = model.module if is_ddp else model
 learning_rate = 6e-4
 optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=learning_rate, device=device)
 
-num_steps = 10
+
+num_steps = 19073  # 10
+warmup_steps = 715  # None
 sum_tokens_per_sec = 0
 sum_dt = 0
 
-def get_lr(it, max_steps, max_lr):
-    """ Cosine with warmup."""
+
+def get_lr(it, max_steps, max_lr, warmup_steps):
+    """Cosine with warmup."""
 
     min_lr = max_lr * 0.1
-    warmup_steps = max_steps * 0.1
+    warmup_steps = warmup_steps if warmup_steps else max_steps * 0.1
 
     # Warmup.
     if it < warmup_steps: return max_lr * (it+1) / warmup_steps
@@ -436,7 +491,7 @@ for step in range(num_steps):
         # All-reduce the loss to get the accum. loss across all GPUs.
         dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
     norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
-    lr = get_lr(step, num_steps, learning_rate)
+    lr = get_lr(step, num_steps, learning_rate, warmup_steps)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
     optimizer.step()
