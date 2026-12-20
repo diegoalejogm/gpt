@@ -1,6 +1,6 @@
 ## GPT2
 
-Implementation of GPT 2 from scratch using PyTorch by hand (no agents/autocomplete).
+Implementation of GPT 2 from scratch using PyTorch by hand (no agents/no autocomplete).
 
 - Implementation in [gpt.py](gpt.py)
 - Benchmarks / Notes in [notes.md](notes.md)
