@@ -13,7 +13,8 @@ Compatible with Mac MPS and NVIDIA GPUs.
 - [x] Data Loader
 - [x] Training Loop
 - [x] Training Optimizations
-- [ ] Training hparams
+- [x] Training hparams
+- [x] Distributed Training (DDP)
 - [ ] Eval metrics
 - [ ] Full run
 
