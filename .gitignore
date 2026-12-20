@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+
+# Environment
+venv/
+.venv/
+
+# Data and outputs (too big for git)
+data/
+*.bin
+*.npy
+checkpoints/
+*.pt
+logs/
+
+# Editor
+.vscode/
