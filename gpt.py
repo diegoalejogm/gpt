@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 @dataclass
 class Config:
-    vocab_size: int = 50_257  # Vocab.
+    vocab_size: int = 50_304 #50_257  # Vocab.
     block_size: int = 1024  # Context size.
     n_head: int = 12  # Number of attention heads in multi-head attention.
     n_layer: int = 12  # Number of transformer layers.
