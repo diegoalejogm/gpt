@@ -5,6 +5,8 @@ import math
 import time
 import torch
 import torch.nn.functional as F
+from torch.nn.parallel import DistributedDataParallel as DDP
+import torch.distributed as dist
 
 @dataclass
 class Config:
@@ -239,30 +241,40 @@ import tiktoken
 
 
 class DataLoader:
-    def __init__(self, B, T) -> None:
+    def __init__(self, B, T, process_rank, num_processes) -> None:
         self.B, self.T = B, T
+        self.process_rank = process_rank
+        self.num_processes = num_processes
+
         with open("tinyshakespeare.txt", "r") as f:
             text = f.read()
         enc = tiktoken.get_encoding("gpt2")
         tokens = enc.encode(text)
         self.tokens = torch.tensor(tokens)
 
-        print(f"Loaded {len(tokens)} tokens")
-        print(f"1 epoch = {len(tokens)// (B*T)} batches")
-        self.current_pos = 0
+        if process_rank == 0:
+            print(f"Loaded {len(tokens)} tokens")
+            print(f"1 epoch = {len(tokens)//self.step_size()} batches")
+
+        self.current_pos = self.start_pos()
 
     def next_batch(self):
         B, T = self.B, self.T
         buffer = self.tokens[self.current_pos : self.current_pos + (B * T) + 1]
         x = buffer[:-1].view(B, T)
         y = buffer[1:].view(B, T)
-        self.current_pos += B * T
+        self.current_pos += self.step_size()
 
         # Reset current_pos when it overflows.
-        if self.current_pos + (B * T + 1) >= len(self.tokens):
-            self.current_pos = 0
+        if self.current_pos + (self.step_size() + 1) >= len(self.tokens):
+            self.current_pos = self.start_pos()
 
         return x, y
+
+    def start_pos(self):
+        return self.B * self.T * self.process_rank
+    def step_size(self):
+        return self.B * self.T * self.num_processes
 
 
 # ---
@@ -324,6 +336,31 @@ def run_inference():
 # run_inference()
 
 ################
+# DDP
+################
+from torch.distributed import init_process_group, get_default_backend_for_device, get_rank, get_world_size, destroy_process_group
+from torch import accelerator
+import os
+
+is_ddp = "RANK" in os.environ
+if is_ddp:
+    ddp_local_rank = int(os.environ["LOCAL_RANK"])
+    accelerator.set_device_index(ddp_local_rank)
+    backend = get_default_backend_for_device(accelerator.current_accelerator() or "")
+    init_process_group(backend)
+    ddp_rank = get_rank()
+    ddp_world_size = get_world_size()
+    master_process = ddp_rank == 0
+else:
+    ddp_local_rank = 0
+    ddp_rank = 0
+    ddp_world_size = 1
+    master_process = True
+
+# import sys; sys.exit();
+
+
+################
 # TRAINING
 ################
 
@@ -339,22 +376,26 @@ def synchronize(device):
 total_batch_size = 524_288 # Approx 0.5M tokens.
 B = 32 # micro batch size.
 T = 1024 # sequence length.
-assert total_batch_size % (B*T) == 0
-grad_accum_steps = total_batch_size // (B*T)
-print(f"Total batch size: {total_batch_size}")
-print(f"Gradient accum. steps: {grad_accum_steps}")
+assert total_batch_size % (B*T*ddp_world_size) == 0
+grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
 
-dataloader = DataLoader(B=B, T=T)
+if master_process:
+    print(f"Total batch size: {total_batch_size}")
+    print(f"Gradient accum. steps: {grad_accum_steps}")
+
+dataloader = DataLoader(B, T, ddp_rank, ddp_world_size)
 torch.set_float32_matmul_precision("high")
 
 # Load model.
-model = GPT(Config(vocab_size=50_304))
-model.to(device)
+
+model = GPT(Config(vocab_size=50_304)).to(device)
 model = torch.compile(model)
+if is_ddp: model = DDP(model, device_ids=[ddp_local_rank])
+raw_model = model.module if is_ddp else model
 
 # optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)#, betas=[0.9, 0.95], eps=1e-8)
 learning_rate = 6e-4
-optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=learning_rate, device=device)
+optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=learning_rate, device=device)
 
 num_steps = 10
 sum_tokens_per_sec = 0
@@ -380,15 +421,21 @@ for step in range(num_steps):
     t0 = time.time()
     optimizer.zero_grad()
     loss_accum = 0
-    for _ in range(grad_accum_steps):
+    for micro_step in range(grad_accum_steps):
         x, y = dataloader.next_batch()
         x, y = x.to(device), y.to(device)
         with torch.autocast(device_type=device, dtype=torch.bfloat16):
             logits, loss = model(x, y)
         loss /= grad_accum_steps
         loss_accum += loss.detach()
+        if is_ddp:
+            # Only sync GPUs on last micro-step.
+            model.require_backward_grad_sync = (micro_step == grad_accum_steps-1)
         loss.backward()
-    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+    if is_ddp:
+        # All-reduce the loss to get the accum. loss across all GPUs.
+        dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
+    norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
     lr = get_lr(step, num_steps, learning_rate)
     for param_group in optimizer.param_groups:
         param_group['lr'] = lr
@@ -398,10 +445,17 @@ for step in range(num_steps):
     synchronize(device)
     t1 = time.time()
     dt = (t1 - t0) * 1000
-    tokens_per_sec = grad_accum_steps * dataloader.B * dataloader.T / (t1 - t0)
-    print(f"Step {step}, loss {loss_accum.item():.6f}, lr: {lr:.4e} norm: {norm:.4f} dt: {dt:.2f} ms, tok.sec: {tokens_per_sec:.2f}")
+    tokens_per_sec = grad_accum_steps * dataloader.B * dataloader.T * ddp_world_size / (t1 - t0)
+
+    if master_process:
+        print(f"Step {step}, loss {loss_accum.item():.6f}, lr: {lr:.4e} norm: {norm:.4f} dt: {dt:.2f} ms, tok.sec: {tokens_per_sec:.2f}")
 
     if step == 0 : continue
     sum_dt += dt
     sum_tokens_per_sec += tokens_per_sec
-print(f"avg_dt: {sum_dt/(num_steps-1):.2f} ms, tok.sec: {sum_tokens_per_sec/(num_steps-1):.2f}")
+
+if master_process:
+    print(f"avg_dt: {sum_dt/(num_steps-1):.2f} ms, tok.sec: {sum_tokens_per_sec/(num_steps-1):.2f}")
+
+if is_ddp:
+    destroy_process_group()
