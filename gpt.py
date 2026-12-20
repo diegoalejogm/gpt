@@ -1,17 +1,20 @@
-from dataclasses import dataclass
-from torch import nn
 import inspect
 import math
 import time
-import torch
-import torch.nn.functional as F
-from torch.nn.parallel import DistributedDataParallel as DDP
-import torch.distributed as dist
+from dataclasses import dataclass
+
 import numpy as np
+import tiktoken
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+from torch import nn
+from torch.nn.parallel import DistributedDataParallel as DDP
+
 
 @dataclass
 class Config:
-    vocab_size: int = 50_304 #50_257  # Vocab.
+    vocab_size: int = 50_304  # 50_257  # Vocab.
     block_size: int = 1024  # Context size.
     n_head: int = 12  # Number of attention heads in multi-head attention.
     n_layer: int = 12  # Number of transformer layers.
@@ -66,7 +69,6 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.c_fc = nn.Linear(config.n_embd, 4 * config.n_embd)
@@ -82,7 +84,6 @@ class MLP(nn.Module):
 
 
 class TransformerBlock(nn.Module):
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.ln_1 = nn.LayerNorm(config.n_embd)
@@ -97,20 +98,19 @@ class TransformerBlock(nn.Module):
 
 
 class GPT(nn.Module):
-
     def __init__(self, config: Config) -> None:
         super().__init__()
         self.config = config
 
         self.transformer = nn.ModuleDict(
-            dict(
-                wte=nn.Embedding(config.vocab_size, config.n_embd),
-                wpe=nn.Embedding(config.block_size, config.n_embd),
-                h=nn.ModuleList(
+            {
+                "wte": nn.Embedding(config.vocab_size, config.n_embd),
+                "wpe": nn.Embedding(config.block_size, config.n_embd),
+                "h": nn.ModuleList(
                     [TransformerBlock(config) for _ in range(config.n_layer)],
                 ),
-                ln_f=nn.LayerNorm(config.n_embd),
-            )
+                "ln_f": nn.LayerNorm(config.n_embd),
+            }
         )
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
 
@@ -155,7 +155,7 @@ class GPT(nn.Module):
         assert model_type in {"gpt2", "gpt2-medium", "gpt2-large", "gpt2-xl"}
         from transformers import GPT2LMHeadModel
 
-        print("loading weights from pretrained gpt: %s" % model_type)
+        print("loading weights from pretrained gpt: {}".format(model_type))
 
         # n_layer, n_head and n_embd are determined from model_type
         config_args = {
@@ -195,9 +195,9 @@ class GPT(nn.Module):
         ]
         # basically the openai checkpoints use a "Conv1D" module, but we only want to use a vanilla Linear
         # this means that we have to transpose these weights when we import them
-        assert len(sd_keys_hf) == len(
-            sd_keys
-        ), f"mismatched keys: {len(sd_keys_hf)} != {len(sd_keys)}"
+        assert len(sd_keys_hf) == len(sd_keys), (
+            f"mismatched keys: {len(sd_keys_hf)} != {len(sd_keys)}"
+        )
         for k in sd_keys_hf:
             if any(k.endswith(w) for w in transposed):
                 # special treatment for the Conv1D weights we need to transpose
@@ -216,30 +216,36 @@ class GPT(nn.Module):
         """Sets up optimizer which applies weight decay to non 1d tensors."""
 
         # All of the candidate parameters (that require grad).
-        param_dict = {pn: p for pn, p in self.named_parameters ()}
+        param_dict = {pn: p for pn, p in self.named_parameters()}
         param_dict = {pn: p for pn, p in param_dict.items() if p.requires_grad}
         # Any parameters that is 2D will be weight decayed.
         # i.e. all weight tensors in matmuls + embeddings decay, all biases and layernorms don't.
-        decay_params = [p for n, p in param_dict.items () if p.dim() >= 2]
-        nodecay_params = [p for n, p in param_dict.items () if p.dim() < 2]
+        decay_params = [p for n, p in param_dict.items() if p.dim() >= 2]
+        nodecay_params = [p for n, p in param_dict.items() if p.dim() < 2]
         optim_groups = [
-            {'params': decay_params, 'weight_decay': weight_decay}, 
-            {'params': nodecay_params, 'weight_decay': 0.0}
+            {"params": decay_params, "weight_decay": weight_decay},
+            {"params": nodecay_params, "weight_decay": 0.0},
         ]
         # Create AdamW optimizer and use the fused version if it is available.
-        use_fused = 'fused' in inspect.signature(torch.optim.AdamW).parameters and 'cuda' in device
+        use_fused = (
+            "fused" in inspect.signature(torch.optim.AdamW).parameters
+            and "cuda" in device
+        )
         num_decay_params = sum(p.numel() for p in decay_params)
         num_nodecay_params = sum(p.numel() for p in nodecay_params)
-        optimizer = torch.optim.AdamW(optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused)
+        optimizer = torch.optim.AdamW(
+            optim_groups, lr=learning_rate, betas=(0.9, 0.95), eps=1e-8, fused=use_fused
+        )
 
-        print (f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} params")
-        print (f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} params")
-        print (f"using fused AdamW: {use_fused}")
-        
+        print(
+            f"num decayed parameter tensors: {len(decay_params)}, with {num_decay_params:,} params"
+        )
+        print(
+            f"num non-decayed parameter tensors: {len(nodecay_params)}, with {num_nodecay_params:,} params"
+        )
+        print(f"using fused AdamW: {use_fused}")
+
         return optimizer
-
-import tiktoken
-
 
 
 class DataLoaderBase:
@@ -311,7 +317,7 @@ class DataLoader(DataLoaderBase):
 
         if process_rank == 0:
             print(f"Loaded {len(tokens)} tokens")
-            print(f"1 epoch = {len(tokens)//self.step_size()} batches")
+            print(f"1 epoch = {len(tokens) // self.step_size()} batches")
 
         self.current_pos = self.start_pos()
 
@@ -390,9 +396,16 @@ def run_inference():
 ################
 # DDP
 ################
-from torch.distributed import init_process_group, get_default_backend_for_device, get_rank, get_world_size, destroy_process_group
-from torch import accelerator
 import os
+
+from torch import accelerator
+from torch.distributed import (
+    destroy_process_group,
+    get_default_backend_for_device,
+    get_rank,
+    get_world_size,
+    init_process_group,
+)
 
 is_ddp = "RANK" in os.environ
 if is_ddp:
@@ -425,10 +438,10 @@ def synchronize(device):
 
 
 # Load dataloader.
-total_batch_size = 524_288 # Approx 0.5M tokens.
-B = 64 # micro batch size.
-T = 1024 # sequence length.
-assert total_batch_size % (B*T*ddp_world_size) == 0
+total_batch_size = 524_288  # Approx 0.5M tokens.
+B = 64  # micro batch size.
+T = 1024  # sequence length.
+assert total_batch_size % (B * T * ddp_world_size) == 0
 grad_accum_steps = total_batch_size // (B * T * ddp_world_size)
 
 if master_process:
@@ -442,12 +455,15 @@ torch.set_float32_matmul_precision("high")
 
 model = GPT(Config(vocab_size=50_304)).to(device)
 model = torch.compile(model)
-if is_ddp: model = DDP(model, device_ids=[ddp_local_rank])
+if is_ddp:
+    model = DDP(model, device_ids=[ddp_local_rank])
 raw_model = model.module if is_ddp else model
 
 # optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)#, betas=[0.9, 0.95], eps=1e-8)
 learning_rate = 6e-4
-optimizer = raw_model.configure_optimizers(weight_decay=0.1, learning_rate=learning_rate, device=device)
+optimizer = raw_model.configure_optimizers(
+    weight_decay=0.1, learning_rate=learning_rate, device=device
+)
 
 
 num_steps = 19073  # 10
@@ -463,14 +479,17 @@ def get_lr(it, max_steps, max_lr, warmup_steps):
     warmup_steps = warmup_steps if warmup_steps else max_steps * 0.1
 
     # Warmup.
-    if it < warmup_steps: return max_lr * (it+1) / warmup_steps
+    if it < warmup_steps:
+        return max_lr * (it + 1) / warmup_steps
     # Min LR.
-    if it > max_steps: return min_lr
+    if it > max_steps:
+        return min_lr
     # Cosine.
     decay_ratio = (it - warmup_steps) / (max_steps - warmup_steps)
     assert 0 <= decay_ratio <= 1
-    coeff = 0.5 + 0.5 * (math.cos(math.pi * decay_ratio)) # [0,1]
-    return coeff * (max_lr-min_lr) + min_lr
+    coeff = 0.5 + 0.5 * (math.cos(math.pi * decay_ratio))  # [0,1]
+    return coeff * (max_lr - min_lr) + min_lr
+
 
 for step in range(num_steps):
     t0 = time.time()
@@ -485,7 +504,7 @@ for step in range(num_steps):
         loss_accum += loss.detach()
         if is_ddp:
             # Only sync GPUs on last micro-step.
-            model.require_backward_grad_sync = (micro_step == grad_accum_steps-1)
+            model.require_backward_grad_sync = micro_step == grad_accum_steps - 1
         loss.backward()
     if is_ddp:
         # All-reduce the loss to get the accum. loss across all GPUs.
@@ -493,24 +512,31 @@ for step in range(num_steps):
     norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
     lr = get_lr(step, num_steps, learning_rate, warmup_steps)
     for param_group in optimizer.param_groups:
-        param_group['lr'] = lr
+        param_group["lr"] = lr
     optimizer.step()
 
     # Logging.
     synchronize(device)
     t1 = time.time()
     dt = (t1 - t0) * 1000
-    tokens_per_sec = grad_accum_steps * dataloader.B * dataloader.T * ddp_world_size / (t1 - t0)
+    tokens_per_sec = (
+        grad_accum_steps * dataloader.B * dataloader.T * ddp_world_size / (t1 - t0)
+    )
 
     if master_process:
-        print(f"Step {step}, loss {loss_accum.item():.6f}, lr: {lr:.4e} norm: {norm:.4f} dt: {dt:.2f} ms, tok.sec: {tokens_per_sec:.2f}")
+        print(
+            f"Step {step}, loss {loss_accum.item():.6f}, lr: {lr:.4e} norm: {norm:.4f} dt: {dt:.2f} ms, tok.sec: {tokens_per_sec:.2f}"
+        )
 
-    if step == 0 : continue
+    if step == 0:
+        continue
     sum_dt += dt
     sum_tokens_per_sec += tokens_per_sec
 
 if master_process:
-    print(f"avg_dt: {sum_dt/(num_steps-1):.2f} ms, tok.sec: {sum_tokens_per_sec/(num_steps-1):.2f}")
+    print(
+        f"avg_dt: {sum_dt / (num_steps - 1):.2f} ms, tok.sec: {sum_tokens_per_sec / (num_steps - 1):.2f}"
+    )
 
 if is_ddp:
     destroy_process_group()
