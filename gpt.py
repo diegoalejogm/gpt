@@ -616,7 +616,7 @@ for step in range(num_steps):
 # Save the final weights, after the last training step.
 if master_process:
     step = num_steps  # checkpoint() reads this global
-    checkpoint(orig_model, run_inference(orig_model))
+    checkpoint(orig_model, run_inference(orig_model), ckpt_dir, run_id)
 
 if master_process:
     print(
