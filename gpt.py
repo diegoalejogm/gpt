@@ -506,7 +506,10 @@ optimizer = orig_model.configure_optimizers(
 
 num_steps = 19073  # 10
 warmup_steps = 715  # None
-inference_every = 500 # 5  # Run inference every N steps.
+
+val_every = 250
+ckpt_every = 500
+
 sum_tokens_per_sec = 0
 sum_dt = 0
 
@@ -541,12 +544,12 @@ if master_process:
 
 for step in range(num_steps):
     # Inference Loop.
-    if master_process and step > 0 and step % inference_every == 0:
+    if master_process and step > 0 and step % ckpt_every == 0:
         samples = run_inference(orig_model)
         checkpoint(orig_model, samples, ckpt_dir, run_id)
 
     # Validation Loop.
-    if step % 100 == 0 or step == num_steps - 1:
+    if step % val_every == 0 or step == num_steps - 1:
         model.eval()
         val_dataloader.reset()
         with torch.no_grad():
