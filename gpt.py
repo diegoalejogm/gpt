@@ -1,8 +1,10 @@
 import inspect
+import json
 import math
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 import numpy as np
 import tiktoken
@@ -374,9 +376,9 @@ print(f"Using device: {device}")
 # ################
 # # INFERENCE
 # ################
-def run_inference():
-    set_seed(42)
-    ### Tokenizer Setup
+def run_inference(model=None) -> list[str]:
+    # Use a separate generator so sampling doesn't disturb the training RNG state.
+    generator = torch.Generator(device=device).manual_seed(42)
 
     tokenizer = tiktoken.get_encoding("gpt2")
     tokens = tokenizer.encode("Hello, I'm a language model,")
@@ -389,22 +391,53 @@ def run_inference():
     x = tokens.to(device)
 
     # Load model
-    # model = GPT.from_pretrained("gpt2")
-    model = GPT(Config(vocab_size=50_304)).to(device)
+    if model is None:
+        # model = GPT.from_pretrained("gpt2")
+        model = GPT(Config(vocab_size=50_304)).to(device)
     model.eval()
 
     # Run inference.
     with torch.no_grad():
         while x.size(1) < max_output_length:
-            logits, loss = model(x)
+            logits, _ = model(x)
             logits = logits[:, -1, :]
             probs = F.softmax(logits, dim=-1)
-            x_next = torch.multinomial(probs, num_samples=1)
+            x_next = torch.multinomial(probs, num_samples=1, generator=generator)
             x = torch.cat([x, x_next], dim=1)
 
-    for row in x.tolist():
-        print(tokenizer.decode(row))
+    samples = [tokenizer.decode(row) for row in x.tolist()]
+    for sample in samples:
+        print(sample)
+    return samples
 
+
+################
+# Checkpoint
+################
+def checkpoint(model, samples, ckpt_dir, run_id):
+    saved_at = datetime.now().isoformat(timespec="seconds")
+
+    # Log samples before the checkpoint so they survive a failed save.
+    with open(os.path.join(ckpt_dir, "samples.jsonl"), "a", encoding="utf-8") as f:
+        record = {"step": step, "saved_at": saved_at, "samples": samples}
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    ckpt = {
+        'model': model.state_dict(),
+        'optimizer': optimizer.state_dict(),
+        'config': model.config,
+        'step': step,
+        'run_id': run_id,
+        'saved_at': saved_at,
+        'samples': samples,
+        'loader': {'shard': dataloader.current_shard,
+                'pos': dataloader.current_pos - dataloader.start_pos()},
+        'rng': {'torch': torch.get_rng_state(),
+                'cuda': torch.cuda.get_rng_state_all()},
+    }
+    path = os.path.join(ckpt_dir, f"model_{step:05d}.pt")
+    torch.save(ckpt, path + ".tmp")
+    os.replace(path + ".tmp", path)
 
 # run_inference()
 
@@ -458,22 +491,21 @@ val_dataloader = ShardedDataLoader(B, T, ddp_rank, ddp_world_size, "val")
 torch.set_float32_matmul_precision("high")
 
 # Load model.
-
-model = GPT(Config(vocab_size=50_304)).to(device)
-model = torch.compile(model)
+orig_model = GPT(Config(vocab_size=50_304)).to(device)
+model = torch.compile(orig_model)
 if is_ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
-raw_model = model.module if is_ddp else model
 
 # optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)#, betas=[0.9, 0.95], eps=1e-8)
 learning_rate = 6e-4
-optimizer = raw_model.configure_optimizers(
+optimizer = orig_model.configure_optimizers(
     weight_decay=0.1, learning_rate=learning_rate, device=device
 )
 
 
 num_steps = 19073  # 10
 warmup_steps = 715  # None
+inference_every = 500 # 5  # Run inference every N steps.
 sum_tokens_per_sec = 0
 sum_dt = 0
 
@@ -497,7 +529,21 @@ def get_lr(it, max_steps, max_lr, warmup_steps):
     return coeff * (max_lr - min_lr) + min_lr
 
 
+ckpt_root = "./.ckpt"
+run_id = datetime.now().strftime("%Y%m%d_%H%M")
+
+ckpt_dir = os.path.join(ckpt_root, run_id)
+log_path = os.path.join(ckpt_dir, "log.txt")
+
+if master_process:
+    os.makedirs(ckpt_dir, exist_ok=True)
+
 for step in range(num_steps):
+    # Inference Loop.
+    if master_process and step > 0 and step % inference_every == 0:
+        samples = run_inference(orig_model)
+        checkpoint(orig_model, samples, ckpt_dir, run_id)
+
     # Validation Loop.
     if step % 100 == 0 or step == num_steps - 1:
         model.eval()
@@ -516,7 +562,10 @@ for step in range(num_steps):
                 # All-reduce the loss to get the accum. loss across all GPUs.
                 dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
             if master_process:
-                print(f"validation loss: {val_loss_accum.item():.4f}")
+                msg = f"Step {step}, val {val_loss_accum.item():.4f}"
+                print(msg)
+                with open(log_path, "a") as f:
+                    f.write(msg + "\n")
 
     # Training Loop.
     t0 = time.time()
@@ -537,7 +586,7 @@ for step in range(num_steps):
     if is_ddp:
         # All-reduce the loss to get the accum. loss across all GPUs.
         dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
-    norm = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+    norm = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), 1.0)
     lr = get_lr(step, num_steps, learning_rate, warmup_steps)
     for param_group in optimizer.param_groups:
         param_group["lr"] = lr
@@ -550,11 +599,11 @@ for step in range(num_steps):
     tokens_per_sec = (
         grad_accum_steps * dataloader.B * dataloader.T * ddp_world_size / (t1 - t0)
     )
-
     if master_process:
-        print(
-            f"Step {step}, loss {loss_accum.item():.6f}, lr: {lr:.4e} norm: {norm:.4f} dt: {dt:.2f} ms, tok.sec: {tokens_per_sec:.2f}"
-        )
+        msg = f"Step {step}, loss {loss_accum.item():.6f}, lr: {lr:.4e} norm: {norm:.4f} dt: {dt:.2f} ms, tok.sec: {tokens_per_sec:.2f}"
+        print(msg)
+        with open(log_path, "a") as f:
+            f.write(msg + "\n")
 
     if step == 0:
         continue
