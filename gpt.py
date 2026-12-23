@@ -401,6 +401,7 @@ def run_inference(model=None) -> list[str]:
         while x.size(1) < max_output_length:
             logits, _ = model(x)
             logits = logits[:, -1, :]
+            logits[:, 50257:] = float("-inf")  # FIX: never sample padding ids
             probs = F.softmax(logits, dim=-1)
             x_next = torch.multinomial(probs, num_samples=1, generator=generator)
             x = torch.cat([x, x_next], dim=1)
@@ -586,6 +587,8 @@ for step in range(num_steps):
     if is_ddp:
         # All-reduce the loss to get the accum. loss across all GPUs.
         dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
+    if not math.isfinite(loss_accum.item()):
+        raise SystemExit(f"non-finite loss at step {step}")
     norm = torch.nn.utils.clip_grad_norm_(orig_model.parameters(), 1.0)
     lr = get_lr(step, num_steps, learning_rate, warmup_steps)
     for param_group in optimizer.param_groups:
@@ -609,6 +612,11 @@ for step in range(num_steps):
         continue
     sum_dt += dt
     sum_tokens_per_sec += tokens_per_sec
+
+# Save the final weights, after the last training step.
+if master_process:
+    step = num_steps  # checkpoint() reads this global
+    checkpoint(orig_model, run_inference(orig_model))
 
 if master_process:
     print(
