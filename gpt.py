@@ -1,5 +1,6 @@
 import inspect
 import math
+import os
 import time
 from dataclasses import dataclass
 
@@ -8,7 +9,14 @@ import tiktoken
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch import nn
+from torch import accelerator, nn
+from torch.distributed import (
+    destroy_process_group,
+    get_default_backend_for_device,
+    get_rank,
+    get_world_size,
+    init_process_group,
+)
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
@@ -369,7 +377,6 @@ print(f"Using device: {device}")
 def run_inference():
     set_seed(42)
     ### Tokenizer Setup
-    import tiktoken
 
     tokenizer = tiktoken.get_encoding("gpt2")
     tokens = tokenizer.encode("Hello, I'm a language model,")
@@ -404,16 +411,6 @@ def run_inference():
 ################
 # DDP
 ################
-import os
-
-from torch import accelerator
-from torch.distributed import (
-    destroy_process_group,
-    get_default_backend_for_device,
-    get_rank,
-    get_world_size,
-    init_process_group,
-)
 
 is_ddp = "RANK" in os.environ
 if is_ddp:
