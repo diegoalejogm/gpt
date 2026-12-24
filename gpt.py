@@ -437,8 +437,10 @@ def checkpoint(model, samples, ckpt_dir, run_id):
                 'cuda': torch.cuda.get_rng_state_all()},
     }
     path = os.path.join(ckpt_dir, f"model_{step:05d}.pt")
-    torch.save(ckpt, path + ".tmp")
-    os.replace(path + ".tmp", path)
+    torch.save({'model': ckpt['model'], 'config': ckpt['config'], 'step': step}, path)
+    latest = os.path.join(ckpt_dir, "latest.pt")
+    torch.save(ckpt, latest + ".tmp")
+    os.replace(latest + ".tmp", latest)
 
 # run_inference()
 
@@ -508,7 +510,7 @@ num_steps = 19073  # 10
 warmup_steps = 715  # None
 
 val_every = 250
-ckpt_every = 500
+ckpt_every = 250
 
 sum_tokens_per_sec = 0
 sum_dt = 0
